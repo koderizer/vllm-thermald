@@ -433,13 +433,25 @@ def write_start_request(state_dir: Path, wall_now: float) -> str:
     return request_id
 
 
+def withdraw_start_request(state_dir: Path, request_id: str) -> bool:
+    """Removes our own unanswered request, but never one that a later command wrote. Returns whether it did."""
+    path = state_dir / START_REQUEST
+    try:
+        if json.loads(path.read_bytes())["id"] != request_id:
+            return False
+        path.unlink()
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def take_start_request(state_dir: Path, wall_now: float) -> Optional[str]:
     """Removes a pending request and returns its id, or None if there is none worth acting on."""
     path = state_dir / START_REQUEST
     try:
-        text = path.read_text()
+        raw = path.read_bytes()
         path.unlink()  # before acting, so one request can never start vLLM twice
-        data = json.loads(text)
+        data = json.loads(raw)
         age = wall_now - float(data["requested_at"])
         request_id = str(data["id"])
     except FileNotFoundError:

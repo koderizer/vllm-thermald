@@ -476,8 +476,8 @@ class ManualStartTests(unittest.TestCase):
         vllm_thermald.write_start_request(self.dir, 1000)
         self.assertIsNone(vllm_thermald.take_start_request(self.dir, 1061))
         self.assertFalse(path.exists())
-        for content in ("not json", "[]", "{}"):
-            path.write_text(content)
+        for content in (b"not json", b"[]", b"{}", b"\xff"):
+            path.write_bytes(content)
             self.assertIsNone(vllm_thermald.take_start_request(self.dir, 1000), content)
             self.assertFalse(path.exists())
 
@@ -503,8 +503,22 @@ class StartCommandTests(unittest.TestCase):
         self.assertIn("isn't running", out)
         self.assertFalse((self.dir / vllm_thermald.START_REQUEST).exists())
 
-    def test_unanswered_request_is_withdrawn(self):
+    def test_older_daemon_is_reported_without_waiting(self):
         (self.dir / "status.json").write_text(json.dumps({"updated": vllm_thermald.time.time()}))
+        code, out = self.run_start()
+        self.assertEqual(code, 1)
+        self.assertIn("older version", out)
+        self.assertFalse((self.dir / vllm_thermald.START_REQUEST).exists())
+
+    def test_only_our_own_request_is_withdrawn(self):
+        first = vllm_thermald.write_start_request(self.dir, 0)
+        second = vllm_thermald.write_start_request(self.dir, 0)
+        self.assertFalse(vllm_thermald.withdraw_start_request(self.dir, first))
+        self.assertTrue(vllm_thermald.withdraw_start_request(self.dir, second))
+
+    def test_unanswered_request_is_withdrawn(self):
+        (self.dir / "status.json").write_text(
+            json.dumps({"updated": vllm_thermald.time.time(), "start_result": None}))
         code, out = self.run_start(timeout_s=0.01)
         self.assertEqual(code, 1)
         self.assertIn("didn't pick up", out)

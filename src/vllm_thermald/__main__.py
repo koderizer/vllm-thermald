@@ -51,8 +51,13 @@ def _read_status() -> dict:
 
 def start_vllm(timeout_s: float = START_TIMEOUT_S) -> int:
     """Asks the daemon rather than calling docker, so the start limits and hold always apply."""
-    if time.time() - _read_status().get("updated", 0) > daemon.STALE_AFTER_S:
+    status = _read_status()
+    if time.time() - status.get("updated", 0) > daemon.STALE_AFTER_S:
         print("not started: the daemon isn't running, so vLLM would have no heat protection", file=sys.stderr)
+        return 1
+    if "start_result" not in status:
+        print("not started: the running daemon is an older version. Run "
+              "`systemctl --user restart vllm-thermald` and try again", file=sys.stderr)
         return 1
     request_id = daemon.write_start_request(daemon.STATE_DIR, time.time())
     deadline = time.monotonic() + timeout_s
@@ -65,13 +70,10 @@ def start_vllm(timeout_s: float = START_TIMEOUT_S) -> int:
             print(f"not started: {result['message']}", file=sys.stderr)
             return 1
         time.sleep(0.2)
-    try:
-        (daemon.STATE_DIR / daemon.START_REQUEST).unlink()
-    except FileNotFoundError:
-        print("no answer from the daemon yet; check `vllm-thermald status`", file=sys.stderr)
+    if daemon.withdraw_start_request(daemon.STATE_DIR, request_id):
+        print("not started: the daemon didn't pick up the request; check `vllm-thermald status`", file=sys.stderr)
     else:
-        print("not started: the daemon didn't pick up the request. If you just upgraded, run "
-              "`systemctl --user restart vllm-thermald` and try again", file=sys.stderr)
+        print("no answer from the daemon yet; check `vllm-thermald status`", file=sys.stderr)
     return 1
 
 
