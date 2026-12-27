@@ -247,6 +247,7 @@ def thermal_status(state_dir: Path = STATE_DIR, now: Optional[float] = None, **_
         "container_status": s.get("container_status"),
         "hold": s.get("hold"),
         "restart_wait_s": controller.get("restart_wait_s"),
+        "restart_wait_if_cool_s": controller.get("restart_wait_if_cool_s"),
         "actions_since_daemon_start": s.get("counts"),
         "reading_age_s": round(now - s.get("updated", 0), 1),
     }
@@ -257,6 +258,8 @@ def thermal_policy(state_dir: Path = STATE_DIR, observations_path: Path = OBSERV
     cfg = (s or {}).get("config")
     if not cfg:
         return {"error": "the daemon has written no configuration; it may be down"}
+    if "cool_margin" not in cfg:  # the running daemon predates the shorter wait, so report it as off
+        cfg = {**cfg, "cool_margin": 0, "cool_max_cooldown_s": cfg["max_cooldown_s"]}
     return {
         "subject": "Physical hardware temperature of the machine running this LLM, not sampling temperature.",
         "active_limits_c": {
@@ -264,14 +267,18 @@ def thermal_policy(state_dir: Path = STATE_DIR, observations_path: Path = OBSERV
             "resume": {"gpu": cfg["resume_gpu"], "board": cfg["resume_board"], "rule": "both sensors at or below"},
             "kill": {"gpu": cfg["kill_gpu"], "board": cfg["kill_board"], "rule": "either sensor at or above"},
             "start": {"gpu": cfg["start_gpu"], "board": cfg["start_board"], "rule": "both sensors at or below"},
+            "cooled_well": {"gpu": cfg["start_gpu"] - cfg["cool_margin"],
+                            "board": cfg["start_board"] - cfg["cool_margin"], "rule": "both sensors at or below"},
         },
         "timing_s": {key: cfg[key] for key in (
-            "min_pause_s", "max_pause_s", "sensor_loss_s", "cooldown_s", "max_cooldown_s", "early_exit_s",
+            "min_pause_s", "max_pause_s", "sensor_loss_s", "cooldown_s", "max_cooldown_s",
+            "cool_max_cooldown_s", "early_exit_s",
         )},
         "states": {
             "normal": "vLLM is running. You can only observe the machine in this state.",
             "paused_cooling": "vLLM is frozen and the model stays loaded. Requests resume afterwards.",
-            "cooldown": "vLLM was killed or failed, and a restart is waiting on a backoff timer that doubles each time.",
+            "cooldown": "vLLM was killed or failed, and a restart is waiting on a backoff timer that doubles each time. "
+            "After a kill it is at most cool_max_cooldown_s once both sensors reach the cooled_well limits.",
             "waiting_for_cool": "vLLM is stopped until both sensors reach the start limits.",
             "held_off": "A human placed a hold. vLLM will not be started or unpaused automatically.",
             "daemon_down": "The daemon is not updating. Nothing is protecting the machine; tell a human.",
