@@ -18,8 +18,15 @@ vllm-thermald install
 ```
 
 That checks the machine, finds your running vLLM container, and starts a service that also runs at boot.
-**From then on, the daemon starts vLLM whenever it's stopped and cool.** To stop vLLM on purpose, run
-`vllm-thermald hold` first.
+**From then on, the daemon starts vLLM whenever it's stopped and cool, after a wait if it was killed or
+failed.** To stop vLLM on purpose, run `vllm-thermald hold` first.
+
+To upgrade, restart the service so it runs the new version:
+
+```bash
+uv tool upgrade vllm-thermald    # or: pipx upgrade vllm-thermald
+systemctl --user restart vllm-thermald
+```
 
 ## How it works
 
@@ -27,10 +34,10 @@ It checks temperatures every second and acts when a sensor crosses a limit:
 
 | Situation | GPU | Board | Action |
 |---|---|---|---|
-| Hot (either sensor) | 85°C | 92°C | `docker pause` |
+| Hot (either sensor), or the GPU reports a hardware thermal slowdown | 85°C | 92°C | `docker pause` |
 | Cooled (both sensors, after at least 30s) | 70°C | 75°C | `docker unpause` |
 | Critical (either sensor), or not cool after 10 minutes paused | 90°C | 96°C | `docker kill` |
-| Stopped and cold (both sensors) | 60°C | 65°C | `docker start` |
+| Stopped and cold (both sensors), and any [restart wait](#restart-wait) is over | 60°C | 65°C | `docker start` |
 
 **Why it pauses first:** a pause removes GPU load within seconds, keeps the model loaded, and in-flight
 requests continue afterwards. A restart reloads the model and runs autotune, the hottest phase, so simply
@@ -40,13 +47,27 @@ turning vLLM off and on could cause the crash it's trying to avoid.
 
 - A missing sensor never counts as cool. If one is missing for 30 seconds vLLM is paused, and if both are
   missing it's killed.
-- After a kill or failed run, restarts wait 5 minutes, doubling up to an hour. An hour of continuous running
-  resets it. This survives daemon restarts and reboots, but a sudden power loss doesn't start a wait.
-- After a kill, that wait is at most 15 minutes if the machine has cooled well: both sensors 10°C or more below
-  the start limits. If it hasn't, the longer wait stays. Change this with `cool_max_cooldown_s` and
-  `cool_margin`, or set `cool_max_cooldown_s` to 3600 to always wait in full.
 - An invalid config logs an error and uses the default limits, rather than leaving vLLM unprotected.
 - systemd restarts the daemon if it crashes or hangs.
+
+### Restart wait
+
+After a kill, or a run that ends within 10 minutes, vLLM stays stopped until a wait is over **and** both
+sensors are at or below the start limits. Cooling down early doesn't end the wait, except as below.
+
+- **It doubles:** 5, 10, 20, 40, then 60 minutes. It goes back to 5 once vLLM has been up for an hour without
+  stopping. Pauses don't restart that hour.
+- **It's shorter when cooling goes well:** after a kill, the wait is at most 15 minutes once both sensors are
+  10°C or more below the start limits, so 50°C GPU and 55°C board by default. Otherwise, and after a failed run,
+  the full wait applies.
+- **It's remembered:** restarting the daemon or rebooting doesn't clear it. A sudden power loss doesn't start one.
+- **You can skip it:** run `vllm-thermald start`.
+
+To see the seconds left, look at `restart_wait_s`, and `restart_wait_if_cool_s` for the shorter wait, in
+`~/.local/state/vllm-thermald/status.json`. The `thermal_status` MCP tool returns both too.
+
+The options are `cooldown_s`, `max_cooldown_s`, `cool_max_cooldown_s` and `cool_margin`. To always wait in full,
+set `cool_max_cooldown_s` to the same value as `max_cooldown_s` (3600 by default).
 
 ## Commands
 
@@ -55,14 +76,14 @@ turning vLLM off and on could cause the crash it's trying to avoid.
 | `vllm-thermald install [--container NAME]` | Set up and start the service |
 | `vllm-thermald uninstall` | Stop and remove the service, keeping config and history |
 | `vllm-thermald doctor` | Check this machine has what the daemon needs |
-| `vllm-thermald status` | Show temperatures and actions |
-| `vllm-thermald start` | Start vLLM now instead of waiting out the restart delay after a kill |
+| `vllm-thermald status` | Show temperatures, vLLM's state, hold, and action counts |
+| `vllm-thermald start` | Start vLLM now, skipping the [restart wait](#restart-wait) |
 | `vllm-thermald hold` / `release` | Stop vLLM being started or unpaused, or undo that. Heat protection stays active |
 | `vllm-thermald check-config` | Validate the config file |
 
-`start` skips only the wait. vLLM must still be at or below the start limits with no hold on, and if it can't
-start, the command says why. It doesn't reset the doubling, so another kill still waits longer. The daemon must
-be running: after upgrading, run `systemctl --user restart vllm-thermald` first.
+`start` skips only the wait. The daemon must be running, both sensors must be at or below the start limits, and
+there must be no hold. If vLLM can't start, the command says why. It doesn't reset the doubling, so another kill
+still waits longer.
 
 Logs: `journalctl --user -u vllm-thermald -f`
 
@@ -86,7 +107,7 @@ files, so a fault in it can't affect protection.
 
 | Tool | Returns |
 |---|---|
-| `thermal_status` | Temperatures, power, state, whether protection is working, headroom, trend |
+| `thermal_status` | Temperatures, power, state, whether protection is working, headroom, trend, restart wait |
 | `thermal_policy` | Active limits, state machine, and what each state means for the agent |
 | `thermal_history` | Temperature and power over time, slowdown counts, logging gaps |
 | `thermal_events` | Log of daemon actions |

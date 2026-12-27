@@ -428,7 +428,7 @@ def _schema(prop: Optional[str] = None, description: str = "", default: int = 0,
 TOOLS: dict = {
     "thermal_status": (thermal_status, _schema(), (
         "Current GPU and board temperature, power, daemon state, whether protection is working, degrees of headroom "
-        "before vLLM is paused, and the last minute's trend. Check before long or heavy work.")),
+        "before vLLM is paused, the last minute's trend, and any restart wait. Check before long or heavy work.")),
     "thermal_policy": (thermal_policy, _schema(), (
         "The daemon's active limits, state machine, what each state means for you, and the owner's notes about this "
         "machine. Read once to understand the rules.")),
@@ -437,8 +437,8 @@ TOOLS: dict = {
         "affects temperature. Readings are every 5s when cool and 1s when hot, so means lean hot. A gap means the "
         "daemon was not logging: machine off, crashed, or daemon down.")),
     "thermal_events": (thermal_events, _schema("limit", "Maximum events, newest last.", 20, 200), (
-        "Log of daemon actions: pause, unpause, kill, start, container_status, sensors, config_error, daemon_started, "
-        "daemon_stopped. Check after an unexplained delay, because you cannot observe a pause while it happens. A "
+        "Log of daemon actions: pause, unpause, kill, start, start_refused, container_status, sensors, config_error, "
+        "daemon_started, daemon_stopped. Check after an unexplained delay, because you cannot observe a pause while it happens. A "
         "daemon_started following other events with no daemon_stopped between suggests a crash or power loss; the "
         "first entry implies nothing, as it only marks where logging began.")),
     "vllm_status": (vllm_status, _schema(), (

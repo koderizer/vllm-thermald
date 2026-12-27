@@ -11,7 +11,7 @@ autotune, which is the hottest phase of the container's life.
        |                  |
        | (critical)       | (critical, or will not cool)
        v                  v
-     killed --(cooldown elapsed and cold)--> running
+     killed --(cooldown elapsed or skipped, and cold)--> running
 
 It fails safe: a missing sensor is unknown rather than cool, and an invalid
 config falls back to default limits rather than leaving the container unprotected.

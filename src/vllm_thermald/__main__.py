@@ -94,8 +94,9 @@ def main(argv: Optional[list] = None) -> int:
     install.add_argument("--container", help="vLLM container name (detected if omitted)")
     commands.add_parser("uninstall", help="stop and remove the service")
     commands.add_parser("doctor", help="check this machine has what the daemon needs")
-    commands.add_parser("status", help="show temperatures and actions")
-    commands.add_parser("start", help="start vLLM now, skipping the wait after a kill; it must still be cool")
+    commands.add_parser("status", help="show temperatures, vLLM's state, hold, and action counts")
+    commands.add_parser("start", help="start vLLM now, skipping the wait after a kill or failed run; it must "
+                        "still be cool, with no hold and the daemon running")
     commands.add_parser("hold", help="stop vLLM being started or unpaused; heat protection stays active")
     commands.add_parser("release", help="undo hold")
     commands.add_parser("check-config", help="validate the config file")
