@@ -282,7 +282,8 @@ def thermal_policy(state_dir: Path = STATE_DIR, observations_path: Path = OBSERV
             "paused_cooling -> normal: resume limits confirmed, no hardware slowdown, and min_pause_s elapsed",
             "normal or paused_cooling -> cooldown: kill limit, not cool at max_pause_s, both sensors missing, "
             "or an exit sooner than early_exit_s",
-            "cooldown -> waiting_for_cool -> normal: backoff elapsed, then start limits confirmed; model reload follows",
+            "cooldown -> waiting_for_cool -> normal: backoff elapsed or skipped by a human, then start limits "
+            "confirmed; model reload follows",
         ],
         "headroom": "Degrees to the nearest pause limit. ample >= 20, moderate 10-19, low < 10. A heuristic of this "
                     "tool, not a daemon rule.",

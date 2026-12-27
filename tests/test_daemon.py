@@ -1,8 +1,12 @@
+import contextlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from vllm_thermald import __main__ as cli
 from vllm_thermald import daemon as vllm_thermald
 from vllm_thermald.daemon import KILL, PAUSE, START, UNPAUSE, Config, Controller, Reading, parse_nvidia
 
@@ -394,6 +398,141 @@ class TickTests(unittest.TestCase):
             d.tick()
         self.assertEqual(d.counts[PAUSE], 0)
         self.assertTrue((Path(tmp.name) / "status.json").exists())
+
+
+class ManualStartTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.d = vllm_thermald.Daemon(Config(), self.dir)
+        self.d.docker = mock.Mock()
+        self.d.docker.act.return_value = (True, "")
+        self.d.ctl.restore_backoff(3600, 3600, vllm_thermald.time.monotonic())
+
+    def tick(self, status="exited", reading=COOL, request=True):
+        request_id = vllm_thermald.write_start_request(self.dir, vllm_thermald.time.time()) if request else None
+        self.d.docker.status.return_value = status
+        with mock.patch.object(vllm_thermald, "read_sensors", return_value=reading):
+            self.d.tick()
+        result = json.loads((self.dir / "status.json").read_text())["start_result"]
+        if request:
+            self.assertEqual(result["id"], request_id)
+        return result
+
+    def assert_refused(self, text, **kwargs):
+        result = self.tick(**kwargs)
+        self.assertFalse(result["ok"])
+        self.assertIn(text, result["message"])
+        self.d.docker.act.assert_not_called()
+        self.assertGreater(self.d.ctl.snapshot(vllm_thermald.time.monotonic())["restart_wait_s"], 3500)
+
+    def test_waits_without_a_request(self):
+        self.tick(request=False)
+        self.d.docker.act.assert_not_called()
+
+    def test_skips_the_wait_but_keeps_the_doubling(self):
+        self.assertTrue(self.tick()["ok"])
+        self.d.docker.act.assert_called_once_with(START)
+        self.assertEqual(self.d.ctl.cooldown, 3600)
+        self.assertEqual(self.d.ctl.snapshot(vllm_thermald.time.monotonic())["restart_wait_s"], 0)
+
+    def test_request_is_used_once_and_a_failed_start_backs_off(self):
+        self.d.docker.act.return_value = (False, "docker broke")
+        result = self.tick()
+        self.assertFalse(result["ok"])
+        self.assertIn("docker broke", result["message"])
+        self.tick(request=False)
+        self.d.docker.act.assert_called_once_with(START)
+
+    def test_refused_when_too_hot(self):
+        self.assert_refused("too hot", reading=Reading(gpu=50, board=66))
+
+    def test_refused_without_a_sensor(self):
+        self.assert_refused("sensor", reading=Reading(gpu=None, board=50))
+        self.assert_refused("sensor", reading=NO_SENSORS)
+
+    def test_refused_when_held(self):
+        self.d.hold_file.touch()
+        self.assert_refused("hold is on")
+
+    def test_refused_when_paused_or_missing(self):
+        self.assert_refused("paused", status="paused")
+        self.assert_refused("does not exist", status="missing")
+
+    def test_already_running_is_ok(self):
+        self.assertTrue(self.tick(status="running")["ok"])
+        self.d.docker.act.assert_not_called()
+
+    def test_request_does_not_override_heat_protection(self):
+        self.assertFalse(self.tick(status="paused", reading=CRITICAL)["ok"])
+        result = self.tick(status="running", reading=CRITICAL)
+        self.assertFalse(result["ok"])
+        self.assertIn("killed", result["message"])
+        self.d.docker.act.assert_called_once_with(KILL)
+
+    def test_old_or_damaged_requests_are_dropped(self):
+        path = self.dir / vllm_thermald.START_REQUEST
+        vllm_thermald.write_start_request(self.dir, 1000)
+        self.assertIsNone(vllm_thermald.take_start_request(self.dir, 1061))
+        self.assertFalse(path.exists())
+        for content in (b"not json", b"[]", b"{}", b"\xff"):
+            path.write_bytes(content)
+            self.assertIsNone(vllm_thermald.take_start_request(self.dir, 1000), content)
+            self.assertFalse(path.exists())
+
+
+class StartCommandTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        patcher = mock.patch.object(vllm_thermald, "STATE_DIR", self.dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_start(self, **kwargs):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = cli.start_vllm(**kwargs)
+        return code, out.getvalue()
+
+    def test_needs_a_running_daemon(self):
+        code, out = self.run_start()
+        self.assertEqual(code, 1)
+        self.assertIn("isn't running", out)
+        self.assertFalse((self.dir / vllm_thermald.START_REQUEST).exists())
+
+    def test_older_daemon_is_reported_without_waiting(self):
+        (self.dir / "status.json").write_text(json.dumps({"updated": vllm_thermald.time.time()}))
+        code, out = self.run_start()
+        self.assertEqual(code, 1)
+        self.assertIn("older version", out)
+        self.assertFalse((self.dir / vllm_thermald.START_REQUEST).exists())
+
+    def test_only_our_own_request_is_withdrawn(self):
+        first = vllm_thermald.write_start_request(self.dir, 0)
+        second = vllm_thermald.write_start_request(self.dir, 0)
+        self.assertFalse(vllm_thermald.withdraw_start_request(self.dir, first))
+        self.assertTrue(vllm_thermald.withdraw_start_request(self.dir, second))
+
+    def test_unanswered_request_is_withdrawn(self):
+        (self.dir / "status.json").write_text(
+            json.dumps({"updated": vllm_thermald.time.time(), "start_result": None}))
+        code, out = self.run_start(timeout_s=0.01)
+        self.assertEqual(code, 1)
+        self.assertIn("didn't pick up", out)
+        self.assertFalse((self.dir / vllm_thermald.START_REQUEST).exists())
+
+    def test_reports_the_daemons_answer(self):
+        for ok, message in ((True, "cool"), (False, "too hot")):
+            (self.dir / "status.json").write_text(json.dumps({
+                "updated": vllm_thermald.time.time(), "start_result": {"id": "x", "ok": ok, "message": message},
+            }))
+            with mock.patch.object(vllm_thermald, "write_start_request", return_value="x"):
+                code, out = self.run_start()
+            self.assertEqual(code, 0 if ok else 1)
+            self.assertIn(message, out)
 
 
 class ConfigTests(unittest.TestCase):

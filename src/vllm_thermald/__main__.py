@@ -14,6 +14,8 @@ from typing import Optional
 
 from . import __version__, daemon, mcp_server, service
 
+START_TIMEOUT_S = 50  # longer than one worst-case daemon loop, including a slow `docker start`
+
 
 def show_status() -> int:
     try:
@@ -39,6 +41,42 @@ def set_hold(on: bool) -> int:
     return 0
 
 
+def _read_status() -> dict:
+    try:
+        status = json.loads((daemon.STATE_DIR / "status.json").read_text())
+        return status if isinstance(status, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def start_vllm(timeout_s: float = START_TIMEOUT_S) -> int:
+    """Asks the daemon rather than calling docker, so the start limits and hold always apply."""
+    status = _read_status()
+    if time.time() - status.get("updated", 0) > daemon.STALE_AFTER_S:
+        print("not started: the daemon isn't running, so vLLM would have no heat protection", file=sys.stderr)
+        return 1
+    if "start_result" not in status:
+        print("not started: the running daemon is an older version. Run "
+              "`systemctl --user restart vllm-thermald` and try again", file=sys.stderr)
+        return 1
+    request_id = daemon.write_start_request(daemon.STATE_DIR, time.time())
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        result = _read_status().get("start_result") or {}
+        if result.get("id") == request_id:
+            if result["ok"]:
+                print(f"ok: {result['message']}")
+                return 0
+            print(f"not started: {result['message']}", file=sys.stderr)
+            return 1
+        time.sleep(0.2)
+    if daemon.withdraw_start_request(daemon.STATE_DIR, request_id):
+        print("not started: the daemon didn't pick up the request; check `vllm-thermald status`", file=sys.stderr)
+    else:
+        print("no answer from the daemon yet; check `vllm-thermald status`", file=sys.stderr)
+    return 1
+
+
 def check_config() -> int:
     try:
         print(json.dumps(dataclasses.asdict(daemon.load_config()), indent=2))
@@ -57,6 +95,7 @@ def main(argv: Optional[list] = None) -> int:
     commands.add_parser("uninstall", help="stop and remove the service")
     commands.add_parser("doctor", help="check this machine has what the daemon needs")
     commands.add_parser("status", help="show temperatures and actions")
+    commands.add_parser("start", help="start vLLM now, skipping the wait after a kill; it must still be cool")
     commands.add_parser("hold", help="stop vLLM being started or unpaused; heat protection stays active")
     commands.add_parser("release", help="undo hold")
     commands.add_parser("check-config", help="validate the config file")
@@ -69,6 +108,7 @@ def main(argv: Optional[list] = None) -> int:
             return service.install(args.container)
         actions = {
             "uninstall": service.uninstall, "doctor": service.doctor, "status": show_status,
+            "start": start_vllm,
             "hold": lambda: set_hold(True), "release": lambda: set_hold(False), "check-config": check_config,
             "run": daemon.run, "mcp": mcp_server.serve,
         }
