@@ -53,8 +53,13 @@ turning vLLM off and on could cause the crash it's trying to avoid.
 | `vllm-thermald uninstall` | Stop and remove the service, keeping config and history |
 | `vllm-thermald doctor` | Check this machine has what the daemon needs |
 | `vllm-thermald status` | Show temperatures and actions |
+| `vllm-thermald start` | Start vLLM now instead of waiting out the restart delay after a kill |
 | `vllm-thermald hold` / `release` | Stop vLLM being started or unpaused, or undo that. Heat protection stays active |
 | `vllm-thermald check-config` | Validate the config file |
+
+`start` skips only the wait. vLLM must still be at or below the start limits with no hold on, and if it can't
+start, the command says why. It doesn't reset the doubling, so another kill still waits longer. The daemon must
+be running: after upgrading, run `systemctl --user restart vllm-thermald` first.
 
 Logs: `journalctl --user -u vllm-thermald -f`
 

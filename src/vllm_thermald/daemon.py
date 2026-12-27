@@ -30,6 +30,7 @@ import signal
 import socket
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -40,15 +41,18 @@ log = logging.getLogger("vllm-thermald")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "vllm-thermald"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "vllm-thermald"
 CONFIG_PATH = CONFIG_DIR / "config.json"
+START_REQUEST = "start-request.json"
 
 PAUSE, UNPAUSE, KILL, START = "pause", "unpause", "kill", "start"
 ACTION_TIMEOUT_S = {PAUSE: 10, UNPAUSE: 10, KILL: 10, START: 30}
 STALE_AFTER_S = 30  # longer than the worst-case loop: sensor + inspect + action timeouts
 KILL_ATTRIBUTION_S = 30  # an exit this soon after a kill request is attributed to it
+START_REQUEST_TTL_S = 60  # an older manual start request is ignored, so it cannot fire by surprise later
 EVENT_REPEAT_S = 60  # identical events are written at most this often
 HOT_LOG_GPU_C, HOT_LOG_BOARD_C = 75, 85  # above these, log every reading rather than every 5s
 CSV_MAX_BYTES, EVENT_LOG_MAX_BYTES = 20_000_000, 1_000_000
 UP_STATUSES = ("running", "paused")
+STARTABLE_STATUSES = ("exited", "created")
 UNCERTAIN_STATUSES = ("unknown", "restarting", "removing")  # say nothing about whether it exited
 CONTAINER_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 
@@ -185,7 +189,26 @@ class Controller:
         self.last_kill_at = now
         return Decision(KILL, reason)
 
-    def step(self, r: Reading, status: str, now: float, hold: bool = False) -> Optional[Decision]:
+    def start_refusal(self, r: Reading, status: str, hold: bool) -> Optional[str]:
+        """Why a manual start cannot go ahead, or None. Only the restart wait may be skipped, never a limit."""
+        if hold:
+            return "hold is on; run `vllm-thermald release` first"
+        if status == "paused":
+            return "vLLM is paused to cool down and will resume by itself"
+        if status == "missing":
+            return "the container does not exist"
+        if status not in STARTABLE_STATUSES:
+            return f"the container status is {status}"
+        if r.gpu is None or r.board is None:
+            return f"a temperature sensor is unavailable (gpu={r.gpu} board={r.board})"
+        if not self.at_or_below(r, self.cfg.start_gpu, self.cfg.start_board):
+            return (f"too hot: gpu={r.gpu}C board={r.board}C, "
+                    f"must be at or below gpu={self.cfg.start_gpu}C board={self.cfg.start_board}C")
+        return None
+
+    def step(
+        self, r: Reading, status: str, now: float, hold: bool = False, start_requested: bool = False
+    ) -> Optional[Decision]:
         self._observe(status, now)
         self.hw_count = self.hw_count + 1 if r.hw_slowdown else 0
         cfg = self.cfg
@@ -232,10 +255,12 @@ class Controller:
                 return Decision(UNPAUSE, f"cooled {temps}")
             return None
 
-        if status in ("exited", "created") and not hold and now >= self.not_before:
+        if status in STARTABLE_STATUSES and not hold and (start_requested or now >= self.not_before):
             if self.at_or_below(r, cfg.start_gpu, cfg.start_board):
                 self.start_pending = True
-                return Decision(START, f"cool {temps}")
+                # Only this wait is skipped: self.cooldown is kept, so another kill still waits longer.
+                self.not_before = min(self.not_before, now)
+                return Decision(START, f"requested by user, cool {temps}" if start_requested else f"cool {temps}")
         return None
 
 
@@ -401,6 +426,33 @@ def restore_backoff(state_dir: Path, ctl: Controller, mono_now: float, wall_now:
         log.warning("ignoring damaged backoff state: %s", exc)
 
 
+def write_start_request(state_dir: Path, wall_now: float) -> str:
+    """Asks the running daemon to start vLLM. Returns an id to match against `start_result`."""
+    request_id = uuid.uuid4().hex
+    _write_json(state_dir / START_REQUEST, {"id": request_id, "requested_at": wall_now})
+    return request_id
+
+
+def take_start_request(state_dir: Path, wall_now: float) -> Optional[str]:
+    """Removes a pending request and returns its id, or None if there is none worth acting on."""
+    path = state_dir / START_REQUEST
+    try:
+        text = path.read_text()
+        path.unlink()  # before acting, so one request can never start vLLM twice
+        data = json.loads(text)
+        age = wall_now - float(data["requested_at"])
+        request_id = str(data["id"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("ignoring unusable start request: %s", exc)
+        return None
+    if abs(age) > START_REQUEST_TTL_S:
+        log.warning("ignoring start request from %.0fs ago", age)
+        return None
+    return request_id
+
+
 def acquire_lock(state_dir: Path):
     """Two daemons would fight over the container. Returns the open lock file, or None if held."""
     lock = open(state_dir / "daemon.lock", "w")
@@ -445,6 +497,7 @@ class Daemon:
         self.last_sensors: Optional[tuple] = None
         self.last_backoff: Optional[tuple] = None
         self.last_csv = 0.0
+        self.start_result: Optional[dict] = None
 
     def _note_changes(self, r: Reading, status: str) -> None:
         if status != self.last_status:
@@ -485,6 +538,7 @@ class Daemon:
                 "sw_slowdown": r.sw_slowdown,
                 "hold": hold,
                 "counts": self.counts,
+                "start_result": self.start_result,
                 "controller": self.ctl.snapshot(now),
                 "config": dataclasses.asdict(self.cfg),
             })
@@ -501,7 +555,9 @@ class Daemon:
         status = self.docker.status()
         hold = self.hold_file.exists()
         self._note_changes(r, status)
-        decision = self.ctl.step(r, status, now, hold)
+        request_id = take_start_request(self.state_dir, time.time())
+        decision = self.ctl.step(r, status, now, hold, start_requested=request_id is not None)
+        ok, error = False, ""
         if decision:
             ok, error = self.docker.act(decision.action)
             if ok:
@@ -509,7 +565,26 @@ class Daemon:
             log.log(logging.WARNING if ok else logging.ERROR, "%s %s: %s (%s %s) %s", decision.action.upper(),
                     "ok" if ok else "FAILED", decision.reason, r.power, r.util, error)
             self.events.write(decision.action, r, reason=decision.reason, ok=ok)
+        if request_id is not None:
+            self._answer_start_request(request_id, r, status, hold, decision, ok, error)
         self._persist(r, status, hold, now)
+
+    def _answer_start_request(
+        self, request_id: str, r: Reading, status: str, hold: bool,
+        decision: Optional[Decision], ok: bool, error: str,
+    ) -> None:
+        if decision and decision.action == START:
+            message = "vLLM is starting; the model still has to load" if ok else f"docker start failed: {error}"
+        elif decision and decision.action == KILL:
+            ok, message = False, f"vLLM had to be killed: {decision.reason}"
+        elif status == "running":
+            ok, message = True, "vLLM is already running"
+        else:
+            ok, message = False, self.ctl.start_refusal(r, status, hold) or "not possible right now"
+        if not ok:
+            log.warning("manual start refused: %s", message)
+            self.events.write("start_refused", r, reason=message)
+        self.start_result = {"id": request_id, "ok": ok, "message": message}
 
     def shutdown(self) -> None:
         """Nothing else would unfreeze the container, unless it is hot or held: then leave it to the next daemon."""
