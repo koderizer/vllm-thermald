@@ -40,8 +40,11 @@ turning vLLM off and on could cause the crash it's trying to avoid.
 
 - A missing sensor never counts as cool. If one is missing for 30 seconds vLLM is paused, and if both are
   missing it's killed.
-- After a kill or failed run, restarts wait 5 minutes, doubling up to an hour. This survives daemon
-  restarts and reboots, but a sudden power loss doesn't start a wait.
+- After a kill or failed run, restarts wait 5 minutes, doubling up to an hour. An hour of continuous running
+  resets it. This survives daemon restarts and reboots, but a sudden power loss doesn't start a wait.
+- After a kill, that wait is at most 15 minutes if the machine has cooled well: both sensors 10°C or more below
+  the start limits. If it hasn't, the longer wait stays. Change this with `cool_max_cooldown_s` and
+  `cool_margin`, or set `cool_max_cooldown_s` to 3600 to always wait in full.
 - An invalid config logs an error and uses the default limits, rather than leaving vLLM unprotected.
 - systemd restarts the daemon if it crashes or hangs.
 

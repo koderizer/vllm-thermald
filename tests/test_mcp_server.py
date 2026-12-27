@@ -134,6 +134,11 @@ class ToolTests(Base):
     def test_policy_without_daemon(self):
         self.assertIn("error", mcp.thermal_policy(self.dir))
 
+    def test_policy_works_with_a_daemon_older_than_the_shorter_wait(self):
+        config = {k: v for k, v in status()["config"].items() if k not in ("cool_margin", "cool_max_cooldown_s")}
+        self.write_status(config=config)
+        self.assertEqual(mcp.thermal_policy(self.dir)["timing_s"]["cool_max_cooldown_s"], config["max_cooldown_s"])
+
     def test_policy_states_cover_every_derived_state(self):
         self.write_status()
         states = mcp.thermal_policy(self.dir)["states"]

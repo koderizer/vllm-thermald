@@ -79,6 +79,8 @@ class Config:
     sensor_loss_s: float = 30  # a sensor missing this long is treated as unsafe
     cooldown_s: float = 300  # wait after a kill or a failed run; doubles each time
     max_cooldown_s: float = 3600
+    cool_max_cooldown_s: float = 900  # caps the wait after a kill instead, once well below the start limits
+    cool_margin: int = 10  # "well below" means both sensors are at least this many degrees under them
     early_exit_s: float = 600  # exiting sooner than this counts as a failed run
     stable_s: float = 3600  # running this long resets the cooldown
 
@@ -133,6 +135,7 @@ class Controller:
         self.paused_since: Optional[float] = None
         self.running_since: Optional[float] = None
         self.not_before = 0.0
+        self.cool_not_before = 0.0  # used instead of not_before when well below the start limits
         self.cooldown = cfg.cooldown_s
         self.hw_count = 0
         self.sensor_missing_since: Optional[float] = None
@@ -164,8 +167,7 @@ class Controller:
             ran_for = now - self.running_since if self.running_since is not None else 0.0
             killed = self.last_kill_at is not None and now - self.last_kill_at <= KILL_ATTRIBUTION_S
             if killed or self.start_pending or ran_for < self.cfg.early_exit_s:
-                self.not_before = now + self.cooldown
-                self.cooldown = min(self.cooldown * 2, self.cfg.max_cooldown_s)
+                self.not_before, self.cool_not_before, self.cooldown = self._next_backoff(now, killed)
             self.start_pending = False
         if not up:
             self.running_since = None
@@ -178,11 +180,37 @@ class Controller:
             "paused_for_s": since(self.paused_since),
             "running_for_s": since(self.running_since),
             "restart_wait_s": round(max(0.0, self.not_before - now), 1),
+            "restart_wait_if_cool_s": round(max(0.0, self.cool_not_before - now), 1),
         }
 
-    def restore_backoff(self, remaining_s: float, cooldown_s: float, now: float) -> None:
+    def _next_backoff(self, now: float, killed: bool) -> tuple:
+        """The (not_before, cool_not_before, cooldown) that follow a kill or failed run at `now`."""
+        # Cooling well says nothing about why a run crashed, so only a kill gets the shorter wait.
+        cool_wait = self._cool_wait(self.cooldown) if killed else self.cooldown
+        return now + self.cooldown, now + cool_wait, min(self.cooldown * 2, self.cfg.max_cooldown_s)
+
+    def backoff_to_save(self, now: float) -> tuple:
+        """The current backoff, or the one a kill just requested will cause.
+
+        The wait only starts once the container is seen to exit, and the daemon may stop before that.
+        """
+        if self.was_up and self.last_kill_at is not None and now - self.last_kill_at <= KILL_ATTRIBUTION_S:
+            return self._next_backoff(self.last_kill_at, killed=True)
+        return self.not_before, self.cool_not_before, self.cooldown
+
+    def _cool_wait(self, wait_s: float) -> float:
+        """The part of a wait that still applies when cooling well. Never below cooldown_s."""
+        return min(wait_s, max(self.cfg.cooldown_s, self.cfg.cool_max_cooldown_s))
+
+    def restore_backoff(
+        self, remaining_s: float, cooldown_s: float, now: float, cool_remaining_s: Optional[float] = None
+    ) -> None:
         """Reinstates a persisted backoff, clamped so a damaged file cannot disable vLLM for long."""
-        self.not_before = now + max(0.0, min(remaining_s, self.cfg.max_cooldown_s))
+        remaining_s = max(0.0, min(remaining_s, self.cfg.max_cooldown_s))
+        if cool_remaining_s is None:  # saved by a version without the shorter wait
+            cool_remaining_s = self._cool_wait(remaining_s)
+        self.not_before = now + remaining_s
+        self.cool_not_before = now + max(0.0, min(cool_remaining_s, remaining_s))
         self.cooldown = max(self.cfg.cooldown_s, min(cooldown_s, self.cfg.max_cooldown_s))
 
     def _kill(self, reason: str, now: float) -> Decision:
@@ -255,12 +283,22 @@ class Controller:
                 return Decision(UNPAUSE, f"cooled {temps}")
             return None
 
-        if status in STARTABLE_STATUSES and not hold and (start_requested or now >= self.not_before):
-            if self.at_or_below(r, cfg.start_gpu, cfg.start_board):
+        if status in STARTABLE_STATUSES and not hold:
+            cooled_well = now >= self.cool_not_before and self.at_or_below(
+                r, cfg.start_gpu - cfg.cool_margin, cfg.start_board - cfg.cool_margin
+            )
+            waited = start_requested or cooled_well or now >= self.not_before
+            if waited and self.at_or_below(r, cfg.start_gpu, cfg.start_board):
+                reason = f"cool {temps}"
+                if start_requested:
+                    reason = f"requested by user, {reason}"
+                elif now < self.not_before:
+                    reason = f"cooled well, {(self.not_before - now) / 60:.0f} min early {temps}"
                 self.start_pending = True
                 # Only this wait is skipped: self.cooldown is kept, so another kill still waits longer.
                 self.not_before = min(self.not_before, now)
-                return Decision(START, f"requested by user, cool {temps}" if start_requested else f"cool {temps}")
+                self.cool_not_before = min(self.cool_not_before, now)
+                return Decision(START, reason)
         return None
 
 
@@ -409,9 +447,11 @@ def load_config_or_defaults(path: Path = CONFIG_PATH) -> tuple:
 
 
 def save_backoff(state_dir: Path, ctl: Controller, mono_now: float, wall_now: float) -> None:
+    not_before, cool_not_before, cooldown = ctl.backoff_to_save(mono_now)
     _write_json(state_dir / "backoff.json", {
-        "restart_at": wall_now + max(0.0, ctl.not_before - mono_now),
-        "cooldown": ctl.cooldown,
+        "restart_at": wall_now + max(0.0, not_before - mono_now),
+        "cool_restart_at": wall_now + max(0.0, cool_not_before - mono_now),
+        "cooldown": cooldown,
     })
 
 
@@ -419,10 +459,14 @@ def restore_backoff(state_dir: Path, ctl: Controller, mono_now: float, wall_now:
     """Keeps a pending backoff across daemon restarts and reboots."""
     try:
         data = json.loads((state_dir / "backoff.json").read_text())
-        ctl.restore_backoff(float(data["restart_at"]) - wall_now, float(data["cooldown"]), mono_now)
+        cool_restart_at = data.get("cool_restart_at")
+        ctl.restore_backoff(
+            float(data["restart_at"]) - wall_now, float(data["cooldown"]), mono_now,
+            None if cool_restart_at is None else float(cool_restart_at) - wall_now,
+        )
     except FileNotFoundError:
         pass
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         log.warning("ignoring damaged backoff state: %s", exc)
 
 
@@ -554,7 +598,7 @@ class Daemon:
                 "controller": self.ctl.snapshot(now),
                 "config": dataclasses.asdict(self.cfg),
             })
-            backoff = (self.ctl.not_before, self.ctl.cooldown)
+            backoff = self.ctl.backoff_to_save(now)
             if backoff != self.last_backoff:
                 save_backoff(self.state_dir, self.ctl, now, wall)
                 self.last_backoff = backoff

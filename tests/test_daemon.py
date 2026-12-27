@@ -163,6 +163,96 @@ class StartTests(unittest.TestCase):
         self.assertEqual(ctl.running_since, 0)
 
 
+class SmartCooldownTests(unittest.TestCase):
+    """A kill at t=0 with the doubling already at its one hour cap."""
+
+    AT_MARGIN = Reading(gpu=50, board=55)
+
+    def killed(self, cooldown=3600, **config):
+        ctl = Controller(Config(**config))
+        ctl.cooldown = cooldown
+        ctl.step(COOL, "running", -1000)
+        self.assertEqual(action(ctl, CRITICAL, "running", -1), KILL)
+        self.assertIsNone(action(ctl, CRITICAL, "exited", 0))
+        return ctl
+
+    def test_restarts_early_once_cooled_well(self):
+        ctl = self.killed()
+        self.assertIsNone(action(ctl, self.AT_MARGIN, "exited", 899))
+        decision = ctl.step(self.AT_MARGIN, "exited", 900)
+        self.assertEqual(decision.action, START)
+        self.assertIn("45 min early", decision.reason)
+        self.assertEqual(ctl.cooldown, 3600)
+
+    def test_waits_in_full_unless_both_sensors_cooled_well(self):
+        for reading in (Reading(gpu=51, board=50), Reading(gpu=45, board=56), Reading(gpu=45), Reading(board=50)):
+            ctl = self.killed()
+            self.assertIsNone(action(ctl, reading, "exited", 3599), reading)
+        ctl = self.killed()
+        self.assertEqual(action(ctl, Reading(gpu=60, board=65), "exited", 3600), START)
+
+    def test_restarts_when_it_cools_well_later(self):
+        ctl = self.killed()
+        self.assertIsNone(action(ctl, Reading(gpu=55, board=58), "exited", 900))
+        self.assertEqual(action(ctl, self.AT_MARGIN, "exited", 1200), START)
+
+    def test_does_not_shorten_waits_already_below_the_cap(self):
+        ctl = self.killed(cooldown=600)
+        self.assertIsNone(action(ctl, COOL, "exited", 599))
+        self.assertEqual(action(ctl, COOL, "exited", 600), START)
+
+    def test_never_shorter_than_the_first_wait(self):
+        ctl = self.killed(cool_max_cooldown_s=0)
+        self.assertIsNone(action(ctl, COOL, "exited", 299))
+        self.assertEqual(action(ctl, COOL, "exited", 300), START)
+
+    def test_can_be_turned_off(self):
+        ctl = self.killed(cool_max_cooldown_s=3600)
+        self.assertIsNone(action(ctl, COOL, "exited", 3599))
+
+    def test_a_lower_max_cooldown_still_wins(self):
+        ctl = self.killed(cooldown=600, max_cooldown_s=600)
+        self.assertEqual(action(ctl, WARM, "exited", 600), None)
+        self.assertEqual(action(ctl, COOL, "exited", 601), START)
+
+    def test_hold_still_blocks_it(self):
+        self.assertIsNone(action(self.killed(), COOL, "exited", 1000, hold=True))
+
+    def test_a_crash_waits_in_full(self):
+        ctl = Controller(Config())
+        ctl.cooldown = 3600
+        ctl.step(COOL, "running", -10)
+        self.assertIsNone(action(ctl, COOL, "exited", 0))
+        self.assertIsNone(action(ctl, COOL, "exited", 3599))
+        self.assertEqual(action(ctl, COOL, "exited", 3600), START)
+
+    def test_a_failed_early_start_backs_off(self):
+        ctl = self.killed()
+        self.assertEqual(action(ctl, COOL, "exited", 900), START)
+        self.assertIsNone(action(ctl, COOL, "exited", 901))
+        self.assertIsNone(action(ctl, COOL, "exited", 4500))
+        self.assertEqual(action(ctl, COOL, "exited", 4501), START)
+
+    def test_survives_a_daemon_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vllm_thermald.save_backoff(Path(tmp), self.killed(), mono_now=100, wall_now=5000)
+            ctl = Controller(Config())
+            vllm_thermald.restore_backoff(Path(tmp), ctl, mono_now=0, wall_now=5300)
+        self.assertEqual((ctl.not_before, ctl.cool_not_before), (3200, 500))
+
+    def test_applies_to_a_wait_saved_by_an_older_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "backoff.json").write_text('{"restart_at": 8000, "cooldown": 3600}')
+            ctl = Controller(Config())
+            vllm_thermald.restore_backoff(Path(tmp), ctl, mono_now=0, wall_now=5000)
+        self.assertEqual((ctl.not_before, ctl.cool_not_before), (3000, 900))
+
+    def test_restored_wait_is_clamped(self):
+        ctl = Controller(Config())
+        ctl.restore_backoff(100, 3600, now=0, cool_remaining_s=10 ** 9)
+        self.assertEqual(ctl.cool_not_before, 100)
+
+
 class SensorLossTests(unittest.TestCase):
     def test_kills_after_sustained_total_sensor_loss(self):
         ctl = Controller(Config())
@@ -296,6 +386,24 @@ class PersistenceTests(unittest.TestCase):
         vllm_thermald.restore_backoff(self.dir, new, mono_now=9000, wall_now=5100)
         self.assertEqual(new.not_before, 9200)
         self.assertEqual(new.cooldown, 600)
+
+    def test_a_kill_is_saved_before_the_exit_is_seen(self):
+        old = Controller(Config())
+        old.step(COOL, "running", 0)
+        self.assertEqual(action(old, CRITICAL, "running", 1000), KILL)
+        vllm_thermald.save_backoff(self.dir, old, mono_now=1000, wall_now=5000)
+        new = Controller(Config())
+        vllm_thermald.restore_backoff(self.dir, new, mono_now=0, wall_now=5010)
+        self.assertIsNone(action(new, COOL, "exited", 289))
+        self.assertEqual(new.cooldown, 600)
+        self.assertEqual(action(new, COOL, "exited", 290), START)
+
+    def test_a_kill_that_did_not_work_is_not_saved_for_long(self):
+        ctl = Controller(Config())
+        ctl.step(COOL, "running", 0)
+        self.assertEqual(action(ctl, CRITICAL, "running", 1000), KILL)
+        ctl.step(COOL, "running", 1031)
+        self.assertEqual(ctl.backoff_to_save(1031), (0.0, 0.0, 300))
 
     def test_damaged_backoff_is_ignored(self):
         for content in ("not json", "[]", '{"restart_at": "x", "cooldown": 1}', "{}"):
